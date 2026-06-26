@@ -46,8 +46,9 @@ Every new implementation must follow this flow:
 
 1. Read and follow the canonical governance documents in `gettalk`.
 2. Open or reference a canonical Discussion before implementation starts.
-3. Link the Discussion or RFC in the Pull Request.
-4. Request Codex Connector review.
+3. Use the canonical Pull Request template at
+   `getfluxo-io/gettalk/.github/PULL_REQUEST_TEMPLATE.md`.
+4. Link the Discussion or RFC in the Pull Request.
 5. Request EstandarMustaq or authorized admin review.
 6. Merge only after review approval and passing checks.
 
