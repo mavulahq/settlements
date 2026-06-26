@@ -12,5 +12,6 @@ Describe the payment adapter change and the payment rail or integration area it 
 
 ## Review
 
+- [ ] This change was prepared on a feature branch, not committed directly to `main`.
 - [ ] Codex Connector review requested.
 - [ ] EstandarMustaq/admin review requested.
