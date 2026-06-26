@@ -38,19 +38,21 @@ pnpm --filter @getfluxo/fpay test
 
 All contributions must be reviewed through Pull Requests.
 
-Rui Manjate (`Debian10010`) has write access to support branch-based
-contribution work in this repository. He must not push directly to `main` or to
-the `getfluxo` monorepo.
+Rui Manjate (`Debian10010`) has triage access to support issue and Pull Request
+coordination without direct push permissions. He must not push directly to this
+repository or to the `getfluxo` monorepo.
 
-Every contribution must follow this flow:
+Every new implementation must follow this flow:
 
-1. Create a feature branch in `fpay-adapter`.
-2. Open a Pull Request targeting `main`.
-3. Request Codex Connector review.
-4. Request EstandarMustaq or authorized admin review.
-5. Merge only after review approval and passing checks.
+1. Read and follow the canonical governance documents in `gettalk`.
+2. Open or reference a canonical Discussion before implementation starts.
+3. Link the Discussion or RFC in the Pull Request.
+4. Request Codex Connector review.
+5. Request EstandarMustaq or authorized admin review.
+6. Merge only after review approval and passing checks.
 
 Direct commits to `main` are policy violations. Because private branch
 protection is not available on the current GitHub plan, this repository relies
-on collaborator discipline, review process, CODEOWNERS visibility, and
-maintainer oversight until server-side enforcement is available.
+on collaborator discipline, Discussion-first governance, review process,
+CODEOWNERS visibility, and maintainer oversight until server-side enforcement
+is available.

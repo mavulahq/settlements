@@ -2,6 +2,10 @@
 
 Describe the payment adapter change and the payment rail or integration area it affects.
 
+Discussion or RFC:
+
+- Link:
+
 ## Safety
 
 - [ ] No credentials, tokens, customer data or production transaction data are included.
@@ -12,6 +16,6 @@ Describe the payment adapter change and the payment rail or integration area it 
 
 ## Review
 
-- [ ] This change was prepared on a feature branch, not committed directly to `main`.
+- [ ] A canonical Discussion or RFC is linked above.
 - [ ] Codex Connector review requested.
 - [ ] EstandarMustaq/admin review requested.
