@@ -5,7 +5,6 @@
   "description": "Payment adapter foundation for Fluxo by getfluxo.io",
   "author": "EstandarMustaq <mustaqueestandarjunior@gmail.com>",
   "license": "SEE LICENSE IN LICENSE",
-  "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -23,13 +22,19 @@
     "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
     "test:ci": "tsc -p tsconfig.json && node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prisma:migrate": "prisma migrate deploy --schema prisma/schema.prisma",
     "lint": "pnpm run typecheck",
     "format:check": "prettier --check .",
     "format": "prettier --write ."
   },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
     "prettier": "^3.1.0",
+    "prisma": "5.7.0",
     "typescript": "^5.3.3"
   }
 }
