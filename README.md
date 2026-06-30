@@ -2,12 +2,11 @@
 
 `fpay` is the payment adapter module for Fluxo by getfluxo.io.
 
-This repository is named `fpay-adapter` on GitHub, but its package identity and
-monorepo path are intentionally the original module name:
+Repository identity:
 
 - package: `@getfluxo/fpay`
 - monorepo path: `packages/fpay`
-- remote repository: `git@github.com:getfluxo-io/fpay-adapter.git`
+- remote repository: `git@github.com:getfluxo-io/fpay.git`
 
 ## Purpose
 
