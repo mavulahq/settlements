@@ -1,0 +1,62 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model PaymentProcess {
+  id                String    @id
+  tenantId          String
+  idempotencyKey    String
+  correlationId     String
+  rail              String
+  amount            Json
+  payer             Json
+  payee             Json
+  providerReference String?
+  state             String
+  failureReason     String?
+  metadata          Json
+  expiresAt         DateTime?
+  settledAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([tenantId, idempotencyKey])
+  @@unique([tenantId, providerReference])
+  @@index([tenantId, state])
+  @@index([tenantId, providerReference])
+  @@map("payment_processes")
+}
+
+model PaymentWebhookReceipt {
+  id                String   @id
+  tenantId          String
+  providerReference String
+  providerEventId   String
+  processId         String?
+  status            String
+  payload           Json
+  receivedAt        DateTime
+  createdAt         DateTime @default(now())
+
+  @@unique([tenantId, providerReference, providerEventId])
+  @@index([tenantId, processId])
+  @@map("payment_webhook_receipts")
+}
+
+model PaymentOutboxEvent {
+  id          String    @id
+  tenantId    String
+  processId   String
+  eventType   String
+  payload     Json
+  status      String    @default("PENDING")
+  availableAt DateTime  @default(now())
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([tenantId, status, availableAt])
+  @@index([tenantId, processId])
+  @@map("payment_outbox_events")
+}
