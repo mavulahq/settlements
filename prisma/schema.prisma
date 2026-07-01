@@ -56,6 +56,7 @@ model PaymentOutboxEvent {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  @@unique([tenantId, processId, eventType])
   @@index([tenantId, status, availableAt])
   @@index([tenantId, processId])
   @@map("payment_outbox_events")
