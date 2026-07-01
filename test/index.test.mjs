@@ -112,6 +112,15 @@ test('rejects conflicting idempotency key reuse', async () => {
       }),
     /different payment request/
   );
+
+  await assert.rejects(
+    () =>
+      manager.start({
+        ...input,
+        providerReference: 'mpesa_ref_conflict_002'
+      }),
+    /different providerReference/
+  );
 });
 
 test('attaches provider references after process creation', async () => {
@@ -186,11 +195,13 @@ test('deduplicates repeated provider webhooks', async () => {
     tenantId: 'tenant_mz_001',
     providerReference: 'mpesa_ref_002',
     providerEventId: 'provider_event_001',
-    status: 'succeeded'
+    status: 'failed',
+    failureReason: 'duplicate-status-must-be-ignored'
   });
 
   assert.equal(first.id, second.id);
   assert.equal(second.state, 'SETTLED');
+  assert.equal(second.failureReason, undefined);
 });
 
 test('replays duplicate webhook receipts without losing transitions', async () => {
@@ -222,18 +233,54 @@ test('replays duplicate webhook receipts without losing transitions', async () =
     tenantId: 'tenant_mz_001',
     providerReference: 'mpesa_ref_replay_001',
     providerEventId: 'provider_event_replay_001',
-    status: 'succeeded'
+    status: 'failed',
+    failureReason: 'duplicate-status-must-be-ignored'
   });
   const second = await manager.recordWebhook({
     tenantId: 'tenant_mz_001',
     providerReference: 'mpesa_ref_replay_001',
     providerEventId: 'provider_event_replay_001',
-    status: 'succeeded'
+    status: 'failed',
+    failureReason: 'duplicate-status-must-be-ignored'
   });
 
   assert.equal(first.state, 'SETTLED');
   assert.equal(second.state, 'SETTLED');
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 1);
+});
+
+test('ignores failure reasons on no-op webhooks', async () => {
+  const store = new MemoryPaymentProcessStore();
+  let currentTime = new Date('2026-06-30T10:00:00.000Z');
+  const manager = new PaymentProcessManager(store, {
+    now: () => currentTime
+  });
+
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_noop_failure_reason_001',
+      providerReference: 'mpesa_ref_noop_failure_reason_001'
+    })
+  );
+  const settled = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_noop_failure_reason_001',
+    providerEventId: 'provider_event_noop_001',
+    status: 'succeeded'
+  });
+
+  currentTime = new Date('2026-06-30T11:00:00.000Z');
+  const replay = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_noop_failure_reason_001',
+    providerEventId: 'provider_event_noop_002',
+    status: 'succeeded',
+    failureReason: 'ignored-on-noop'
+  });
+
+  assert.equal(replay.state, 'SETTLED');
+  assert.equal(replay.failureReason, undefined);
+  assert.deepEqual(replay.settledAt, settled.settledAt);
 });
 
 test('marks inconsistent terminal updates for compensation', async () => {
@@ -320,6 +367,40 @@ test('reconciles only selected candidates', async () => {
   assert.equal(result.updated, 1);
   assert.equal(firstStored?.state, 'EXPIRED');
   assert.equal(secondStored?.state, 'PROVIDER_PENDING');
+});
+
+test('reconciles overdue candidates before non-overdue active processes', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z')
+  });
+
+  const future = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_reconcile_future_001',
+      providerReference: 'mpesa_ref_reconcile_future_001',
+      expiresAt: new Date('2026-06-30T12:00:00.000Z')
+    })
+  );
+  const overdue = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_reconcile_overdue_001',
+      providerReference: 'mpesa_ref_reconcile_overdue_001',
+      expiresAt: new Date('2026-06-30T09:00:00.000Z')
+    })
+  );
+
+  const result = await manager.reconcile({
+    tenantId: 'tenant_mz_001',
+    limit: 1
+  });
+  const futureStored = await store.findProcessByIdempotencyKey('tenant_mz_001', future.idempotencyKey);
+  const overdueStored = await store.findProcessByIdempotencyKey('tenant_mz_001', overdue.idempotencyKey);
+
+  assert.equal(result.checked, 1);
+  assert.equal(result.updated, 1);
+  assert.equal(futureStored?.state, 'PROVIDER_PENDING');
+  assert.equal(overdueStored?.state, 'EXPIRED');
 });
 
 test('keeps settlement outbox disabled by default', async () => {

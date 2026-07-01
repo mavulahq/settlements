@@ -35,6 +35,7 @@ model PaymentWebhookReceipt {
   providerEventId   String
   processId         String?
   status            String
+  failureReason     String?
   payload           Json
   receivedAt        DateTime
   createdAt         DateTime @default(now())
