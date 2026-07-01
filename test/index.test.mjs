@@ -50,6 +50,28 @@ test('rejects non-positive payment amounts', () => {
   );
 });
 
+test('rejects unsupported payment rails', () => {
+  assert.throws(
+    () =>
+      assertValidPaymentRequest({
+        tenantId: 'tenant_mz_001',
+        idempotencyKey: 'idem_rail_001',
+        rail: 'unsupported',
+        amount: {
+          currency: 'MZN',
+          valueMinor: 15000
+        },
+        payer: {
+          accountRef: 'customer_001'
+        },
+        payee: {
+          accountRef: 'merchant_001'
+        }
+      }),
+    /unsupported rail/
+  );
+});
+
 test('creates payment processes idempotently', async () => {
   const store = new MemoryPaymentProcessStore();
   const manager = new PaymentProcessManager(store, {
@@ -67,6 +89,78 @@ test('creates payment processes idempotently', async () => {
   assert.equal(first.id, second.id);
   assert.equal(first.state, 'PROVIDER_PENDING');
   assert.equal((await manager.metrics({ tenantId: input.tenantId })).active, 1);
+});
+
+test('rejects conflicting idempotency key reuse', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store);
+
+  const input = paymentInput({
+    idempotencyKey: 'idem_process_conflict_001',
+    providerReference: 'mpesa_ref_conflict_001'
+  });
+  await manager.start(input);
+
+  await assert.rejects(
+    () =>
+      manager.start({
+        ...input,
+        amount: {
+          currency: 'MZN',
+          valueMinor: 16000
+        }
+      }),
+    /different payment request/
+  );
+});
+
+test('attaches provider references after process creation', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store);
+
+  const process = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_attach_001'
+    })
+  );
+  const attached = await manager.attachProviderReference({
+    tenantId: 'tenant_mz_001',
+    idempotencyKey: 'idem_attach_001',
+    providerReference: 'mpesa_ref_attach_001'
+  });
+  const settled = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_attach_001',
+    providerEventId: 'provider_event_attach_001',
+    status: 'succeeded'
+  });
+
+  assert.equal(process.state, 'PENDING');
+  assert.equal(attached.state, 'PROVIDER_PENDING');
+  assert.equal(settled.state, 'SETTLED');
+});
+
+test('rejects duplicate provider references in memory store', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store);
+
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_duplicate_ref_001',
+      providerReference: 'mpesa_ref_duplicate_001'
+    })
+  );
+
+  await assert.rejects(
+    () =>
+      manager.start(
+        paymentInput({
+          idempotencyKey: 'idem_duplicate_ref_002',
+          providerReference: 'mpesa_ref_duplicate_001'
+        })
+      ),
+    /providerReference/
+  );
 });
 
 test('deduplicates repeated provider webhooks', async () => {
@@ -97,6 +191,49 @@ test('deduplicates repeated provider webhooks', async () => {
 
   assert.equal(first.id, second.id);
   assert.equal(second.state, 'SETTLED');
+});
+
+test('replays duplicate webhook receipts without losing transitions', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z'),
+    settlementOutboxEnabled: true
+  });
+
+  const process = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_webhook_replay_001',
+      providerReference: 'mpesa_ref_replay_001'
+    })
+  );
+  await store.createWebhookReceipt({
+    id: 'receipt_replay_001',
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_replay_001',
+    providerEventId: 'provider_event_replay_001',
+    processId: process.id,
+    status: 'succeeded',
+    payload: {},
+    receivedAt: new Date('2026-06-30T10:00:00.000Z'),
+    createdAt: new Date('2026-06-30T10:00:00.000Z')
+  });
+
+  const first = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_replay_001',
+    providerEventId: 'provider_event_replay_001',
+    status: 'succeeded'
+  });
+  const second = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_replay_001',
+    providerEventId: 'provider_event_replay_001',
+    status: 'succeeded'
+  });
+
+  assert.equal(first.state, 'SETTLED');
+  assert.equal(second.state, 'SETTLED');
+  assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 1);
 });
 
 test('marks inconsistent terminal updates for compensation', async () => {
@@ -151,6 +288,40 @@ test('expires overdue active processes', async () => {
   assert.equal(stored?.state, 'EXPIRED');
 });
 
+test('reconciles only selected candidates', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z')
+  });
+
+  const first = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_reconcile_limit_001',
+      providerReference: 'mpesa_ref_reconcile_limit_001',
+      expiresAt: new Date('2026-06-30T09:00:00.000Z')
+    })
+  );
+  const second = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_reconcile_limit_002',
+      providerReference: 'mpesa_ref_reconcile_limit_002',
+      expiresAt: new Date('2026-06-30T09:00:00.000Z')
+    })
+  );
+
+  const result = await manager.reconcile({
+    tenantId: 'tenant_mz_001',
+    limit: 1
+  });
+  const firstStored = await store.findProcessByIdempotencyKey('tenant_mz_001', first.idempotencyKey);
+  const secondStored = await store.findProcessByIdempotencyKey('tenant_mz_001', second.idempotencyKey);
+
+  assert.equal(result.checked, 1);
+  assert.equal(result.updated, 1);
+  assert.equal(firstStored?.state, 'EXPIRED');
+  assert.equal(secondStored?.state, 'PROVIDER_PENDING');
+});
+
 test('keeps settlement outbox disabled by default', async () => {
   const store = new MemoryPaymentProcessStore();
   const manager = new PaymentProcessManager(store);
@@ -177,17 +348,18 @@ function paymentInput(overrides = {}) {
     idempotencyKey: overrides.idempotencyKey || 'idem_process_default',
     correlationId: overrides.correlationId || 'corr_process_default',
     rail: 'mpesa',
-    amount: {
+    amount: overrides.amount || {
       currency: 'MZN',
       valueMinor: 15000
     },
-    payer: {
+    payer: overrides.payer || {
       accountRef: 'customer_001',
       phoneNumber: '+258840000000'
     },
-    payee: {
+    payee: overrides.payee || {
       accountRef: 'merchant_001'
     },
+    metadata: overrides.metadata,
     providerReference: overrides.providerReference,
     expiresAt: overrides.expiresAt
   };

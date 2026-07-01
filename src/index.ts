@@ -50,6 +50,12 @@ export type PaymentProcessState =
 
 export type PaymentWebhookStatus = 'pending' | 'succeeded' | 'failed';
 
+export interface AttachProviderReferenceInput {
+  tenantId: string;
+  idempotencyKey: string;
+  providerReference: string;
+}
+
 export interface StartPaymentProcessInput extends PaymentRequest {
   correlationId: string;
   providerReference?: string;
@@ -130,8 +136,9 @@ export interface PaymentProcessStore {
       failureReason?: string;
       settledAt?: Date;
       updatedAt: Date;
+      expectedState?: PaymentProcessState;
     },
-  ): Promise<PaymentProcessStatus>;
+  ): Promise<PaymentProcessStatus | undefined>;
   findWebhookReceipt(
     tenantId: string,
     providerReference: string,
@@ -140,7 +147,7 @@ export interface PaymentProcessStore {
   createWebhookReceipt(receipt: PaymentWebhookReceipt): Promise<boolean>;
   appendOutboxEvent(event: PaymentOutboxEvent): Promise<void>;
   listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }): Promise<PaymentProcessStatus[]>;
-  expireProcesses(input: { tenantId?: string; now: Date }): Promise<number>;
+  expireProcesses(input: { tenantId?: string; now: Date; processIds?: string[] }): Promise<number>;
   metrics(input?: { tenantId?: string }): Promise<PaymentProcessMetrics>;
   close?(): Promise<void>;
 }
@@ -154,6 +161,27 @@ export interface PaymentProcessManagerOptions {
 const ACTIVE_STATES: PaymentProcessState[] = ['PENDING', 'PROVIDER_PENDING'];
 const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const SETTLEMENT_COMPLETED_EVENT = 'payments.settlement_completed';
+const SUPPORTED_RAILS: PaymentRail[] = ['mpesa', 'emola', 'mkesh', 'bank_transfer'];
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => canonicalize(entry));
+  }
+
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalize(entry)]),
+    );
+  }
+
+  return value;
+}
 
 export function assertValidPaymentRequest(request: PaymentRequest): PaymentRequest {
   if (!request.tenantId.trim()) {
@@ -164,8 +192,8 @@ export function assertValidPaymentRequest(request: PaymentRequest): PaymentReque
     throw new Error('idempotencyKey is required');
   }
 
-  if (!request.rail) {
-    throw new Error('rail is required');
+  if (!SUPPORTED_RAILS.includes(request.rail)) {
+    throw new Error(`unsupported rail: ${request.rail}`);
   }
 
   if (!Number.isInteger(request.amount.valueMinor) || request.amount.valueMinor <= 0) {
@@ -205,11 +233,12 @@ export class PaymentProcessManager {
 
     const existing = await this.store.findProcessByIdempotencyKey(input.tenantId, input.idempotencyKey);
     if (existing) {
+      this.assertSameStartInput(existing, input);
       return existing;
     }
 
     const now = this.now();
-    return this.store.createProcess({
+    const created = await this.store.createProcess({
       id: randomUUID(),
       tenantId: input.tenantId,
       idempotencyKey: input.idempotencyKey,
@@ -225,6 +254,47 @@ export class PaymentProcessManager {
       createdAt: now,
       updatedAt: now,
     });
+    this.assertSameStartInput(created, input);
+    return created;
+  }
+
+  async attachProviderReference(input: AttachProviderReferenceInput): Promise<PaymentProcessStatus> {
+    if (!input.tenantId.trim()) {
+      throw new Error('tenantId is required');
+    }
+    if (!input.idempotencyKey.trim()) {
+      throw new Error('idempotencyKey is required');
+    }
+    if (!input.providerReference.trim()) {
+      throw new Error('providerReference is required');
+    }
+
+    const process = await this.store.findProcessByIdempotencyKey(input.tenantId, input.idempotencyKey);
+    if (!process) {
+      throw new Error('payment process not found for idempotency key');
+    }
+    if (process.providerReference === input.providerReference) {
+      return process;
+    }
+    if (process.providerReference && process.providerReference !== input.providerReference) {
+      throw new Error('payment process already has a different providerReference');
+    }
+    if (!ACTIVE_STATES.includes(process.state)) {
+      throw new Error(`cannot attach providerReference to ${process.state} process`);
+    }
+
+    const existingReference = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
+    if (existingReference && existingReference.id !== process.id) {
+      throw new Error('providerReference is already attached to another payment process');
+    }
+
+    const updated = await this.store.updateProcess(process.id, {
+      providerReference: input.providerReference,
+      state: 'PROVIDER_PENDING',
+      updatedAt: this.now(),
+      expectedState: process.state,
+    });
+    return updated ?? this.attachProviderReference(input);
   }
 
   async recordWebhook(input: RecordPaymentWebhookInput): Promise<PaymentProcessStatus> {
@@ -240,7 +310,7 @@ export class PaymentProcessManager {
       if (!process) {
         throw new Error('payment process not found for duplicate webhook');
       }
-      return process;
+      return this.applyWebhookTransition(process, input.status, input.failureReason, this.now());
     }
 
     const process = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
@@ -261,31 +331,14 @@ export class PaymentProcessManager {
       createdAt: now,
     });
     if (!receiptCreated) {
-      return this.store.findProcessByProviderReference(input.tenantId, input.providerReference).then((stored) => {
-        if (!stored) {
-          throw new Error('payment process not found for duplicate webhook');
-        }
-        return stored;
-      });
+      const stored = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
+      if (!stored) {
+        throw new Error('payment process not found for duplicate webhook');
+      }
+      return this.applyWebhookTransition(stored, input.status, input.failureReason, now);
     }
 
-    const transition = this.transition(process.state, input.status);
-    if (transition.state === process.state && transition.failureReason === process.failureReason) {
-      return process;
-    }
-
-    const updated = await this.store.updateProcess(process.id, {
-      state: transition.state,
-      failureReason: transition.failureReason ?? input.failureReason,
-      settledAt: transition.state === 'SETTLED' ? now : undefined,
-      updatedAt: now,
-    });
-
-    if (updated.state === 'SETTLED' && this.settlementOutboxEnabled) {
-      await this.store.appendOutboxEvent(this.settlementOutboxEvent(updated, now));
-    }
-
-    return updated;
+    return this.applyWebhookTransition(process, input.status, input.failureReason, now);
   }
 
   async reconcile(input: { tenantId?: string; limit?: number } = {}): Promise<{ checked: number; updated: number }> {
@@ -295,7 +348,11 @@ export class PaymentProcessManager {
       limit: input.limit ?? 100,
       now,
     });
-    const expired = await this.store.expireProcesses({ tenantId: input.tenantId, now });
+    const expired = await this.store.expireProcesses({
+      tenantId: input.tenantId,
+      now,
+      processIds: candidates.map((candidate) => candidate.id),
+    });
     return { checked: candidates.length, updated: expired };
   }
 
@@ -309,6 +366,41 @@ export class PaymentProcessManager {
 
   metrics(input?: { tenantId?: string }): Promise<PaymentProcessMetrics> {
     return this.store.metrics(input);
+  }
+
+  private async applyWebhookTransition(
+    process: PaymentProcessStatus,
+    status: PaymentWebhookStatus,
+    failureReason: string | undefined,
+    now: Date,
+  ): Promise<PaymentProcessStatus> {
+    const transition = this.transition(process.state, status);
+    const nextFailureReason = transition.failureReason ?? failureReason;
+    if (transition.state === process.state && nextFailureReason === process.failureReason) {
+      await this.appendSettlementOutboxIfRequired(process, status, now);
+      return process;
+    }
+
+    const updated = await this.store.updateProcess(process.id, {
+      state: transition.state,
+      failureReason: nextFailureReason,
+      settledAt: transition.state === 'SETTLED' ? now : undefined,
+      updatedAt: now,
+      expectedState: process.state,
+    });
+    if (!updated) {
+      const current = process.providerReference
+        ? await this.store.findProcessByProviderReference(process.tenantId, process.providerReference)
+        : await this.store.findProcessByIdempotencyKey(process.tenantId, process.idempotencyKey);
+      if (!current) {
+        throw new Error('payment process not found during webhook transition');
+      }
+      return this.applyWebhookTransition(current, status, failureReason, now);
+    }
+
+    await this.appendSettlementOutboxIfRequired(updated, status, now);
+
+    return updated;
   }
 
   private transition(
@@ -357,6 +449,16 @@ export class PaymentProcessManager {
     };
   }
 
+  private async appendSettlementOutboxIfRequired(
+    process: PaymentProcessStatus,
+    status: PaymentWebhookStatus,
+    now: Date,
+  ): Promise<void> {
+    if (process.state === 'SETTLED' && status === 'succeeded' && this.settlementOutboxEnabled) {
+      await this.store.appendOutboxEvent(this.settlementOutboxEvent(process, now));
+    }
+  }
+
   private assertWebhookInput(input: RecordPaymentWebhookInput): void {
     if (!input.tenantId.trim()) {
       throw new Error('tenantId is required');
@@ -369,6 +471,26 @@ export class PaymentProcessManager {
     }
     if (!['pending', 'succeeded', 'failed'].includes(input.status)) {
       throw new Error(`unsupported webhook status: ${input.status}`);
+    }
+  }
+
+  private assertSameStartInput(existing: PaymentProcessStatus, input: StartPaymentProcessInput): void {
+    const comparable = {
+      rail: input.rail,
+      amount: input.amount,
+      payer: input.payer,
+      payee: input.payee,
+      metadata: input.metadata ?? {},
+    };
+    const stored = {
+      rail: existing.rail,
+      amount: existing.amount,
+      payer: existing.payer,
+      payee: existing.payee,
+      metadata: existing.metadata,
+    };
+    if (canonicalJson(stored) !== canonicalJson(comparable)) {
+      throw new Error('idempotencyKey is already used for a different payment request');
     }
   }
 }
@@ -393,6 +515,12 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
     if (existing) {
       return existing;
     }
+    if (process.providerReference) {
+      const existingReference = await this.findProcessByProviderReference(process.tenantId, process.providerReference);
+      if (existingReference) {
+        throw new Error('providerReference is already attached to another payment process');
+      }
+    }
 
     this.processes.set(process.id, this.cloneProcess(process));
     this.idempotency.set(this.key(process.tenantId, process.idempotencyKey), process.id);
@@ -410,11 +538,21 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
       failureReason?: string;
       settledAt?: Date;
       updatedAt: Date;
+      expectedState?: PaymentProcessState;
     },
   ) {
     const current = this.processes.get(processId);
     if (!current) {
       throw new Error(`payment process not found: ${processId}`);
+    }
+    if (patch.expectedState && current.state !== patch.expectedState) {
+      return undefined;
+    }
+    if (patch.providerReference) {
+      const existingReference = await this.findProcessByProviderReference(current.tenantId, patch.providerReference);
+      if (existingReference && existingReference.id !== processId) {
+        throw new Error('providerReference is already attached to another payment process');
+      }
     }
 
     const updated = this.cloneProcess({
@@ -447,6 +585,16 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
   }
 
   async appendOutboxEvent(event: PaymentOutboxEvent) {
+    if (
+      [...this.outbox.values()].some(
+        (stored) =>
+          stored.tenantId === event.tenantId &&
+          stored.processId === event.processId &&
+          stored.eventType === event.eventType,
+      )
+    ) {
+      return;
+    }
     this.outbox.set(event.id, this.cloneOutbox(event));
   }
 
@@ -457,10 +605,14 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
       .map((process) => this.cloneProcess(process));
   }
 
-  async expireProcesses(input: { tenantId?: string; now: Date }) {
+  async expireProcesses(input: { tenantId?: string; now: Date; processIds?: string[] }) {
     let expired = 0;
+    const processIds = input.processIds ? new Set(input.processIds) : undefined;
     for (const process of this.processes.values()) {
       if (input.tenantId && process.tenantId !== input.tenantId) {
+        continue;
+      }
+      if (processIds && !processIds.has(process.id)) {
         continue;
       }
       if (process.expiresAt && process.expiresAt.getTime() <= input.now.getTime() && ACTIVE_STATES.includes(process.state)) {
@@ -599,6 +751,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
       failureReason?: string;
       settledAt?: Date;
       updatedAt: Date;
+      expectedState?: PaymentProcessState;
     },
   ) {
     const result = await this.pool.query(
@@ -609,6 +762,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
           "settledAt" = COALESCE($5, "settledAt"),
           "updatedAt" = $6
       WHERE "id" = $1
+        AND ($7::text IS NULL OR "state" = $7)
       RETURNING *`,
       [
         processId,
@@ -617,9 +771,13 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
         patch.failureReason ?? null,
         patch.settledAt ?? null,
         patch.updatedAt,
+        patch.expectedState ?? null,
       ],
     );
     if (!result.rows[0]) {
+      if (patch.expectedState) {
+        return undefined;
+      }
       throw new Error(`payment process not found: ${processId}`);
     }
     return this.processFromRow(result.rows[0]);
@@ -660,7 +818,8 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
     await this.pool.query(
       `INSERT INTO "payment_outbox_events" (
         "id", "tenantId", "processId", "eventType", "payload", "status", "availableAt", "publishedAt", "createdAt", "updatedAt"
-      ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)`,
+      ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
+      ON CONFLICT ("tenantId", "processId", "eventType") DO NOTHING`,
       [
         event.id,
         event.tenantId,
@@ -686,15 +845,19 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
     }
   }
 
-  async expireProcesses(input: { tenantId?: string; now: Date }) {
+  async expireProcesses(input: { tenantId?: string; now: Date; processIds?: string[] }) {
+    if (input.processIds && input.processIds.length === 0) {
+      return 0;
+    }
     const result = await this.pool.query(
       `UPDATE "payment_processes"
       SET "state" = 'EXPIRED', "updatedAt" = $1
       WHERE "state" = ANY($2::text[])
         AND "expiresAt" IS NOT NULL
         AND "expiresAt" <= $1
-        AND ($3::text IS NULL OR "tenantId" = $3)`,
-      [input.now, ACTIVE_STATES, input.tenantId ?? null],
+        AND ($3::text IS NULL OR "tenantId" = $3)
+        AND ($4::text[] IS NULL OR "id" = ANY($4::text[]))`,
+      [input.now, ACTIVE_STATES, input.tenantId ?? null, input.processIds ?? null],
     );
     return Number(result.rowCount || 0);
   }
