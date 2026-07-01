@@ -106,6 +106,7 @@ export interface PaymentWebhookReceipt {
   providerEventId: string;
   processId: string;
   status: PaymentWebhookStatus;
+  failureReason?: string;
   payload: Record<string, unknown>;
   receivedAt: Date;
   createdAt: Date;
@@ -310,7 +311,7 @@ export class PaymentProcessManager {
       if (!process) {
         throw new Error('payment process not found for duplicate webhook');
       }
-      return this.applyWebhookTransition(process, input.status, input.failureReason, this.now());
+      return this.applyWebhookTransition(process, existingReceipt.status, existingReceipt.failureReason, existingReceipt.receivedAt);
     }
 
     const process = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
@@ -326,16 +327,27 @@ export class PaymentProcessManager {
       providerEventId: input.providerEventId,
       processId: process.id,
       status: input.status,
+      failureReason: input.failureReason,
       payload: input.payload ?? {},
       receivedAt: input.receivedAt ?? now,
       createdAt: now,
     });
     if (!receiptCreated) {
-      const stored = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
-      if (!stored) {
+      const storedReceipt = await this.store.findWebhookReceipt(
+        input.tenantId,
+        input.providerReference,
+        input.providerEventId,
+      );
+      const storedProcess = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
+      if (!storedReceipt || !storedProcess) {
         throw new Error('payment process not found for duplicate webhook');
       }
-      return this.applyWebhookTransition(stored, input.status, input.failureReason, now);
+      return this.applyWebhookTransition(
+        storedProcess,
+        storedReceipt.status,
+        storedReceipt.failureReason,
+        storedReceipt.receivedAt,
+      );
     }
 
     return this.applyWebhookTransition(process, input.status, input.failureReason, now);
@@ -375,8 +387,8 @@ export class PaymentProcessManager {
     now: Date,
   ): Promise<PaymentProcessStatus> {
     const transition = this.transition(process.state, status);
-    const nextFailureReason = transition.failureReason ?? failureReason;
-    if (transition.state === process.state && nextFailureReason === process.failureReason) {
+    const nextFailureReason = this.nextFailureReason(process, transition.state, status, failureReason);
+    if (transition.state === process.state) {
       await this.appendSettlementOutboxIfRequired(process, status, now);
       return process;
     }
@@ -428,6 +440,27 @@ export class PaymentProcessManager {
     return current === 'FAILED' ? { state: current } : { state: 'FAILED' };
   }
 
+  private nextFailureReason(
+    process: PaymentProcessStatus,
+    nextState: PaymentProcessState,
+    status: PaymentWebhookStatus,
+    failureReason: string | undefined,
+  ): string | undefined {
+    if (nextState === process.state) {
+      return process.failureReason;
+    }
+
+    if (status === 'failed') {
+      return failureReason ?? process.failureReason;
+    }
+
+    if (nextState === 'COMPENSATION_REQUIRED') {
+      return failureReason ?? process.failureReason;
+    }
+
+    return process.failureReason;
+  }
+
   private settlementOutboxEvent(process: PaymentProcessStatus, now: Date): PaymentOutboxEvent {
     return {
       id: randomUUID(),
@@ -475,6 +508,10 @@ export class PaymentProcessManager {
   }
 
   private assertSameStartInput(existing: PaymentProcessStatus, input: StartPaymentProcessInput): void {
+    if (input.providerReference && input.providerReference !== existing.providerReference) {
+      throw new Error('idempotencyKey is already used for a different providerReference');
+    }
+
     const comparable = {
       rail: input.rail,
       amount: input.amount,
@@ -600,7 +637,17 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
 
   async listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }) {
     return [...this.processes.values()]
-      .filter((process) => (!input.tenantId || process.tenantId === input.tenantId) && ACTIVE_STATES.includes(process.state))
+      .filter(
+        (process) =>
+          (!input.tenantId || process.tenantId === input.tenantId) &&
+          ACTIVE_STATES.includes(process.state) &&
+          Boolean(process.expiresAt && process.expiresAt.getTime() <= input.now.getTime()),
+      )
+      .sort((left, right) => {
+        const leftExpiresAt = left.expiresAt?.getTime() ?? Number.MAX_SAFE_INTEGER;
+        const rightExpiresAt = right.expiresAt?.getTime() ?? Number.MAX_SAFE_INTEGER;
+        return leftExpiresAt - rightExpiresAt || left.createdAt.getTime() - right.createdAt.getTime();
+      })
       .slice(0, input.limit)
       .map((process) => this.cloneProcess(process));
   }
@@ -665,6 +712,7 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
   private cloneReceipt(receipt: PaymentWebhookReceipt): PaymentWebhookReceipt {
     return {
       ...receipt,
+      failureReason: receipt.failureReason,
       payload: { ...receipt.payload },
       receivedAt: new Date(receipt.receivedAt),
       createdAt: new Date(receipt.createdAt),
@@ -796,8 +844,8 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
   async createWebhookReceipt(receipt: PaymentWebhookReceipt) {
     const result = await this.pool.query(
       `INSERT INTO "payment_webhook_receipts" (
-        "id", "tenantId", "providerReference", "providerEventId", "processId", "status", "payload", "receivedAt", "createdAt"
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+        "id", "tenantId", "providerReference", "providerEventId", "processId", "status", "failureReason", "payload", "receivedAt", "createdAt"
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
       ON CONFLICT ("tenantId", "providerReference", "providerEventId") DO NOTHING`,
       [
         receipt.id,
@@ -806,6 +854,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
         receipt.providerEventId,
         receipt.processId,
         receipt.status,
+        receipt.failureReason ?? null,
         JSON.stringify(receipt.payload),
         receipt.receivedAt,
         receipt.createdAt,
@@ -899,10 +948,12 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
     const result = await client.query(
       `SELECT * FROM "payment_processes"
       WHERE "state" = ANY($1::text[])
+        AND "expiresAt" IS NOT NULL
+        AND "expiresAt" <= $4
         AND ($2::text IS NULL OR "tenantId" = $2)
-      ORDER BY "createdAt" ASC
+      ORDER BY "expiresAt" ASC, "createdAt" ASC
       LIMIT $3`,
-      [ACTIVE_STATES, input.tenantId ?? null, input.limit],
+      [ACTIVE_STATES, input.tenantId ?? null, input.limit, input.now],
     );
     return result.rows;
   }
@@ -936,6 +987,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
       providerEventId: row.providerEventId,
       processId: row.processId,
       status: row.status,
+      failureReason: row.failureReason ?? undefined,
       payload: row.payload ?? {},
       receivedAt: new Date(row.receivedAt),
       createdAt: new Date(row.createdAt),
