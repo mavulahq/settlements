@@ -52,13 +52,20 @@ model PaymentOutboxEvent {
   eventType   String
   payload     Json
   status      String    @default("PENDING")
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(3)
   availableAt DateTime  @default(now())
+  lockedUntil DateTime?
+  lockedBy    String?
   publishedAt DateTime?
+  failedAt    DateTime?
+  lastError   String?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
   @@unique([tenantId, processId, eventType])
   @@index([tenantId, status, availableAt])
+  @@index([status, availableAt, createdAt], map: "payment_outbox_events_publish_claim")
   @@index([tenantId, processId])
   @@map("payment_outbox_events")
 }
