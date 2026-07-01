@@ -225,8 +225,8 @@ test('replays duplicate webhook receipts without losing transitions', async () =
     processId: process.id,
     status: 'succeeded',
     payload: {},
-    receivedAt: new Date('2026-06-30T10:00:00.000Z'),
-    createdAt: new Date('2026-06-30T10:00:00.000Z')
+    receivedAt: new Date('2026-06-30T09:00:00.000Z'),
+    createdAt: new Date('2026-06-30T09:00:00.000Z')
   });
 
   const first = await manager.recordWebhook({
@@ -245,6 +245,7 @@ test('replays duplicate webhook receipts without losing transitions', async () =
   });
 
   assert.equal(first.state, 'SETTLED');
+  assert.deepEqual(first.settledAt, new Date('2026-06-30T10:00:00.000Z'));
   assert.equal(second.state, 'SETTLED');
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 1);
 });
@@ -309,6 +310,35 @@ test('marks inconsistent terminal updates for compensation', async () => {
 
   assert.equal(result.state, 'COMPENSATION_REQUIRED');
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).compensationRequired, 1);
+});
+
+test('updates failure reasons on distinct failed webhooks', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store);
+
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_failed_reason_001',
+      providerReference: 'mpesa_ref_failed_reason_001'
+    })
+  );
+  await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_failed_reason_001',
+    providerEventId: 'provider_event_failed_reason_001',
+    status: 'failed'
+  });
+
+  const result = await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_failed_reason_001',
+    providerEventId: 'provider_event_failed_reason_002',
+    status: 'failed',
+    failureReason: 'provider-final-failure'
+  });
+
+  assert.equal(result.state, 'FAILED');
+  assert.equal(result.failureReason, 'provider-final-failure');
 });
 
 test('expires overdue active processes', async () => {
