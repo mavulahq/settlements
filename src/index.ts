@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import type { PoolClient } from 'pg';
+import type { PoolClient, PoolConfig } from 'pg';
 
 export type PaymentRail = 'mpesa' | 'emola' | 'mkesh' | 'bank_transfer';
 
@@ -184,6 +184,34 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
+function postgresPoolConfig(databaseUrl: string): PoolConfig {
+  const url = new URL(databaseUrl);
+  const schema = url.searchParams.get('schema');
+  const searchPath = url.searchParams.get('search_path');
+  if (!schema && !searchPath) {
+    return { connectionString: databaseUrl };
+  }
+
+  url.searchParams.delete('schema');
+  url.searchParams.delete('search_path');
+  const configuredSearchPath = searchPath ?? `${schema},public`;
+  const schemas = configuredSearchPath
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(entry)) {
+        throw new Error(`invalid PostgreSQL schema name: ${entry}`);
+      }
+      return entry;
+    });
+
+  return {
+    connectionString: url.toString(),
+    options: `-c search_path=${schemas.join(',')}`,
+  };
+}
+
 export function assertValidPaymentRequest(request: PaymentRequest): PaymentRequest {
   if (!request.tenantId.trim()) {
     throw new Error('tenantId is required');
@@ -311,7 +339,7 @@ export class PaymentProcessManager {
       if (!process) {
         throw new Error('payment process not found for duplicate webhook');
       }
-      return this.applyWebhookTransition(process, existingReceipt.status, existingReceipt.failureReason, existingReceipt.receivedAt);
+      return this.applyWebhookTransition(process, existingReceipt.status, existingReceipt.failureReason, this.now());
     }
 
     const process = await this.store.findProcessByProviderReference(input.tenantId, input.providerReference);
@@ -346,7 +374,7 @@ export class PaymentProcessManager {
         storedProcess,
         storedReceipt.status,
         storedReceipt.failureReason,
-        storedReceipt.receivedAt,
+        now,
       );
     }
 
@@ -388,7 +416,7 @@ export class PaymentProcessManager {
   ): Promise<PaymentProcessStatus> {
     const transition = this.transition(process.state, status);
     const nextFailureReason = this.nextFailureReason(process, transition.state, status, failureReason);
-    if (transition.state === process.state) {
+    if (transition.state === process.state && nextFailureReason === process.failureReason) {
       await this.appendSettlementOutboxIfRequired(process, status, now);
       return process;
     }
@@ -447,6 +475,9 @@ export class PaymentProcessManager {
     failureReason: string | undefined,
   ): string | undefined {
     if (nextState === process.state) {
+      if (status === 'failed' && process.state === 'FAILED') {
+        return failureReason ?? process.failureReason;
+      }
       return process.failureReason;
     }
 
@@ -735,7 +766,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
   private readonly pool: Pool;
 
   constructor(databaseUrl: string | Pool) {
-    this.pool = typeof databaseUrl === 'string' ? new Pool({ connectionString: databaseUrl }) : databaseUrl;
+    this.pool = typeof databaseUrl === 'string' ? new Pool(postgresPoolConfig(databaseUrl)) : databaseUrl;
   }
 
   async findProcessByIdempotencyKey(tenantId: string, idempotencyKey: string) {
