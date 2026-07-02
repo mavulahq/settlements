@@ -97,6 +97,9 @@ export interface PaymentProcessMetrics {
   expired: number;
   compensationRequired: number;
   outboxPending: number;
+  outboxPublishing: number;
+  outboxPublished: number;
+  outboxFailed: number;
 }
 
 export interface PaymentWebhookReceipt {
@@ -112,15 +115,58 @@ export interface PaymentWebhookReceipt {
   createdAt: Date;
 }
 
+export interface DomainEventEnvelope<TPayload extends object = Record<string, unknown>> {
+  event_id: string;
+  event_type: string;
+  event_version: number;
+  occurred_at: string;
+  tenant_id: string;
+  aggregate: {
+    type: string;
+    id: string;
+    version: number;
+  };
+  correlation_id: string;
+  causation_id: string;
+  idempotency_key?: string;
+  payload: TPayload;
+  metadata: {
+    producer: 'fpay';
+    data_classification: 'restricted';
+    schema_uri: string;
+  };
+}
+
+export interface PaymentSettlementCompletedPayload {
+  settlement_id: string;
+  payment_process_id: string;
+  provider_reference: string;
+  rail: PaymentRail;
+  money: {
+    amount: string;
+    currency: 'MZN';
+  };
+  settled_at: string;
+  reconciliation_status: 'MATCHED';
+}
+
+export type PaymentOutboxStatus = 'PENDING' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+
 export interface PaymentOutboxEvent {
   id: string;
   tenantId: string;
   processId: string;
   eventType: string;
-  payload: Record<string, unknown>;
-  status: 'PENDING' | 'PUBLISHED';
+  payload: DomainEventEnvelope<PaymentSettlementCompletedPayload>;
+  status: PaymentOutboxStatus;
+  attempts: number;
+  maxAttempts: number;
   availableAt: Date;
+  lockedUntil?: Date;
+  lockedBy?: string;
   publishedAt?: Date;
+  failedAt?: Date;
+  lastError?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -147,6 +193,9 @@ export interface PaymentProcessStore {
   ): Promise<PaymentWebhookReceipt | undefined>;
   createWebhookReceipt(receipt: PaymentWebhookReceipt): Promise<boolean>;
   appendOutboxEvent(event: PaymentOutboxEvent): Promise<void>;
+  claimOutboxEvents(input: { limit: number; now: Date; lockUntil: Date; lockedBy: string }): Promise<PaymentOutboxEvent[]>;
+  markOutboxEventPublished(event: PaymentOutboxEvent, now: Date): Promise<void>;
+  markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, input: { now: Date; retryAt: Date }): Promise<void>;
   listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }): Promise<PaymentProcessStatus[]>;
   expireProcesses(input: { tenantId?: string; now: Date; processIds?: string[] }): Promise<number>;
   metrics(input?: { tenantId?: string }): Promise<PaymentProcessMetrics>;
@@ -163,6 +212,8 @@ const ACTIVE_STATES: PaymentProcessState[] = ['PENDING', 'PROVIDER_PENDING'];
 const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const SETTLEMENT_COMPLETED_EVENT = 'payments.settlement_completed';
 const SUPPORTED_RAILS: PaymentRail[] = ['mpesa', 'emola', 'mkesh', 'bank_transfer'];
+const PAYMENT_OUTBOX_MAX_ATTEMPTS = 3;
+const DOMAIN_EVENT_SCHEMA_URI = 'contracts/domain-events/event-envelope.schema.json';
 
 function canonicalJson(value: unknown): string {
   return JSON.stringify(canonicalize(value));
@@ -182,6 +233,21 @@ function canonicalize(value: unknown): unknown {
   }
 
   return value;
+}
+
+function eventId(): string {
+  return `evt_${randomUUID()}`;
+}
+
+function moneyFromMinor(amount: MoneyAmount): PaymentSettlementCompletedPayload['money'] {
+  const sign = amount.valueMinor < 0 ? '-' : '';
+  const absolute = Math.abs(amount.valueMinor);
+  const units = Math.floor(absolute / 100);
+  const cents = String(absolute % 100).padStart(2, '0');
+  return {
+    amount: `${sign}${units}.${cents}`,
+    currency: amount.currency,
+  };
 }
 
 function postgresPoolConfig(databaseUrl: string): PoolConfig {
@@ -408,6 +474,28 @@ export class PaymentProcessManager {
     return this.store.metrics(input);
   }
 
+  claimOutboxEvents(input: { limit?: number; now?: Date; leaseMs?: number; lockedBy: string }): Promise<PaymentOutboxEvent[]> {
+    const now = input.now ?? this.now();
+    return this.store.claimOutboxEvents({
+      limit: input.limit ?? 25,
+      now,
+      lockUntil: new Date(now.getTime() + (input.leaseMs ?? 30_000)),
+      lockedBy: input.lockedBy,
+    });
+  }
+
+  markOutboxEventPublished(event: PaymentOutboxEvent, now = this.now()): Promise<void> {
+    return this.store.markOutboxEventPublished(event, now);
+  }
+
+  markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, now = this.now()): Promise<void> {
+    const retryDelayMs = Math.min(60_000, 1000 * 2 ** Math.max(event.attempts - 1, 0));
+    return this.store.markOutboxEventFailed(event, error, {
+      now,
+      retryAt: new Date(now.getTime() + retryDelayMs),
+    });
+  }
+
   private async applyWebhookTransition(
     process: PaymentProcessStatus,
     status: PaymentWebhookStatus,
@@ -493,20 +581,48 @@ export class PaymentProcessManager {
   }
 
   private settlementOutboxEvent(process: PaymentProcessStatus, now: Date): PaymentOutboxEvent {
+    if (!process.providerReference) {
+      throw new Error('providerReference is required for settlement outbox event');
+    }
+    const occurredAt = (process.settledAt ?? now).toISOString();
+    const payload: PaymentSettlementCompletedPayload = {
+      settlement_id: process.id,
+      payment_process_id: process.id,
+      provider_reference: process.providerReference,
+      rail: process.rail,
+      money: moneyFromMinor(process.amount),
+      settled_at: occurredAt,
+      reconciliation_status: 'MATCHED',
+    };
     return {
       id: randomUUID(),
       tenantId: process.tenantId,
       processId: process.id,
       eventType: SETTLEMENT_COMPLETED_EVENT,
       payload: {
+        event_id: eventId(),
+        event_type: SETTLEMENT_COMPLETED_EVENT,
+        event_version: 1,
+        occurred_at: occurredAt,
         tenant_id: process.tenantId,
-        process_id: process.id,
-        provider_reference: process.providerReference,
-        rail: process.rail,
-        amount: process.amount,
+        aggregate: {
+          type: 'settlement',
+          id: process.id,
+          version: 1,
+        },
         correlation_id: process.correlationId,
+        causation_id: `${process.id}:settled`,
+        idempotency_key: `${process.tenantId}:${process.id}:payments.settlement_completed:v1`,
+        payload,
+        metadata: {
+          producer: 'fpay',
+          data_classification: 'restricted',
+          schema_uri: DOMAIN_EVENT_SCHEMA_URI,
+        },
       },
       status: 'PENDING',
+      attempts: 0,
+      maxAttempts: PAYMENT_OUTBOX_MAX_ATTEMPTS,
       availableAt: now,
       createdAt: now,
       updatedAt: now,
@@ -666,6 +782,58 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
     this.outbox.set(event.id, this.cloneOutbox(event));
   }
 
+  async claimOutboxEvents(input: { limit: number; now: Date; lockUntil: Date; lockedBy: string }) {
+    return [...this.outbox.values()]
+      .filter((event) => this.canClaimOutbox(event, input.now))
+      .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime())
+      .slice(0, input.limit)
+      .map((event) => {
+        const updated: PaymentOutboxEvent = {
+          ...event,
+          status: 'PUBLISHING',
+          attempts: event.attempts + 1,
+          lockedUntil: input.lockUntil,
+          lockedBy: input.lockedBy,
+          updatedAt: input.now,
+        };
+        this.outbox.set(event.id, this.cloneOutbox(updated));
+        return this.cloneOutbox(updated);
+      });
+  }
+
+  async markOutboxEventPublished(event: PaymentOutboxEvent, now: Date) {
+    const current = this.outbox.get(event.id);
+    if (!current || current.status !== 'PUBLISHING' || current.lockedBy !== event.lockedBy) {
+      return;
+    }
+    this.outbox.set(event.id, this.cloneOutbox({
+      ...current,
+      status: 'PUBLISHED',
+      lockedUntil: undefined,
+      lockedBy: undefined,
+      publishedAt: now,
+      updatedAt: now,
+    }));
+  }
+
+  async markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, input: { now: Date; retryAt: Date }) {
+    const current = this.outbox.get(event.id);
+    if (!current || current.status !== 'PUBLISHING' || current.lockedBy !== event.lockedBy) {
+      return;
+    }
+    const terminal = current.attempts >= current.maxAttempts;
+    this.outbox.set(event.id, this.cloneOutbox({
+      ...current,
+      status: terminal ? 'FAILED' : 'PENDING',
+      lockedUntil: undefined,
+      lockedBy: undefined,
+      failedAt: terminal ? input.now : undefined,
+      lastError: error.message.slice(0, 2000),
+      availableAt: terminal ? current.availableAt : input.retryAt,
+      updatedAt: input.now,
+    }));
+  }
+
   async listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }) {
     return [...this.processes.values()]
       .filter(
@@ -710,6 +878,9 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
       expired: processes.filter((process) => process.state === 'EXPIRED').length,
       compensationRequired: processes.filter((process) => process.state === 'COMPENSATION_REQUIRED').length,
       outboxPending: outbox.filter((event) => event.status === 'PENDING').length,
+      outboxPublishing: outbox.filter((event) => event.status === 'PUBLISHING').length,
+      outboxPublished: outbox.filter((event) => event.status === 'PUBLISHED').length,
+      outboxFailed: outbox.filter((event) => event.status === 'FAILED').length,
     };
   }
 
@@ -724,6 +895,13 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
 
   private receiptKey(tenantId: string, providerReference: string, providerEventId: string) {
     return `${tenantId}:${providerReference}:${providerEventId}`;
+  }
+
+  private canClaimOutbox(event: PaymentOutboxEvent, now: Date): boolean {
+    return (
+      (event.status === 'PENDING' && event.availableAt.getTime() <= now.getTime()) ||
+      (event.status === 'PUBLISHING' && Boolean(event.lockedUntil && event.lockedUntil.getTime() <= now.getTime()))
+    );
   }
 
   private cloneProcess(process: PaymentProcessStatus): PaymentProcessStatus {
@@ -753,9 +931,11 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
   private cloneOutbox(event: PaymentOutboxEvent): PaymentOutboxEvent {
     return {
       ...event,
-      payload: { ...event.payload },
+      payload: structuredClone(event.payload),
       availableAt: new Date(event.availableAt),
+      lockedUntil: event.lockedUntil ? new Date(event.lockedUntil) : undefined,
       publishedAt: event.publishedAt ? new Date(event.publishedAt) : undefined,
+      failedAt: event.failedAt ? new Date(event.failedAt) : undefined,
       createdAt: new Date(event.createdAt),
       updatedAt: new Date(event.updatedAt),
     };
@@ -897,8 +1077,9 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
   async appendOutboxEvent(event: PaymentOutboxEvent) {
     await this.pool.query(
       `INSERT INTO "payment_outbox_events" (
-        "id", "tenantId", "processId", "eventType", "payload", "status", "availableAt", "publishedAt", "createdAt", "updatedAt"
-      ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
+        "id", "tenantId", "processId", "eventType", "payload", "status", "attempts", "maxAttempts",
+        "availableAt", "lockedUntil", "lockedBy", "publishedAt", "failedAt", "lastError", "createdAt", "updatedAt"
+      ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       ON CONFLICT ("tenantId", "processId", "eventType") DO NOTHING`,
       [
         event.id,
@@ -907,10 +1088,83 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
         event.eventType,
         JSON.stringify(event.payload),
         event.status,
+        event.attempts,
+        event.maxAttempts,
         event.availableAt,
+        event.lockedUntil ?? null,
+        event.lockedBy ?? null,
         event.publishedAt ?? null,
+        event.failedAt ?? null,
+        event.lastError ?? null,
         event.createdAt,
         event.updatedAt,
+      ],
+    );
+  }
+
+  async claimOutboxEvents(input: { limit: number; now: Date; lockUntil: Date; lockedBy: string }) {
+    const result = await this.pool.query(
+      `UPDATE "payment_outbox_events"
+      SET
+        "status" = 'PUBLISHING',
+        "attempts" = "attempts" + 1,
+        "lockedUntil" = $2,
+        "lockedBy" = $3,
+        "updatedAt" = $1
+      WHERE "id" IN (
+        SELECT "id"
+        FROM "payment_outbox_events"
+        WHERE (
+          ("status" = 'PENDING' AND "availableAt" <= $1)
+          OR ("status" = 'PUBLISHING' AND "lockedUntil" <= $1)
+        )
+        ORDER BY "createdAt" ASC
+        LIMIT $4
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING *`,
+      [input.now, input.lockUntil, input.lockedBy, input.limit],
+    );
+    return result.rows.map((row) => this.outboxFromRow(row));
+  }
+
+  async markOutboxEventPublished(event: PaymentOutboxEvent, now: Date) {
+    await this.pool.query(
+      `UPDATE "payment_outbox_events"
+      SET "status" = 'PUBLISHED',
+          "publishedAt" = $2,
+          "lockedUntil" = NULL,
+          "lockedBy" = NULL,
+          "updatedAt" = $2
+      WHERE "id" = $1
+        AND "status" = 'PUBLISHING'
+        AND "lockedBy" = $3`,
+      [event.id, now, event.lockedBy ?? null],
+    );
+  }
+
+  async markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, input: { now: Date; retryAt: Date }) {
+    const terminal = event.attempts >= event.maxAttempts;
+    await this.pool.query(
+      `UPDATE "payment_outbox_events"
+      SET "status" = $2,
+          "availableAt" = $3,
+          "failedAt" = $4,
+          "lastError" = $5,
+          "lockedUntil" = NULL,
+          "lockedBy" = NULL,
+          "updatedAt" = $6
+      WHERE "id" = $1
+        AND "status" = 'PUBLISHING'
+        AND "lockedBy" = $7`,
+      [
+        event.id,
+        terminal ? 'FAILED' : 'PENDING',
+        terminal ? event.availableAt : input.retryAt,
+        terminal ? input.now : null,
+        error.message.slice(0, 2000),
+        input.now,
+        event.lockedBy ?? null,
       ],
     );
   }
@@ -953,7 +1207,22 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
           SELECT COUNT(*)::int
           FROM "payment_outbox_events"
           WHERE "status" = 'PENDING' AND ($2::text IS NULL OR "tenantId" = $2)
-        ) AS "outboxPending"
+        ) AS "outboxPending",
+        (
+          SELECT COUNT(*)::int
+          FROM "payment_outbox_events"
+          WHERE "status" = 'PUBLISHING' AND ($2::text IS NULL OR "tenantId" = $2)
+        ) AS "outboxPublishing",
+        (
+          SELECT COUNT(*)::int
+          FROM "payment_outbox_events"
+          WHERE "status" = 'PUBLISHED' AND ($2::text IS NULL OR "tenantId" = $2)
+        ) AS "outboxPublished",
+        (
+          SELECT COUNT(*)::int
+          FROM "payment_outbox_events"
+          WHERE "status" = 'FAILED' AND ($2::text IS NULL OR "tenantId" = $2)
+        ) AS "outboxFailed"
       FROM "payment_processes"
       WHERE ($2::text IS NULL OR "tenantId" = $2)`,
       [ACTIVE_STATES, input?.tenantId ?? null],
@@ -965,6 +1234,9 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
       expired: Number(row.expired || 0),
       compensationRequired: Number(row.compensationRequired || 0),
       outboxPending: Number(row.outboxPending || 0),
+      outboxPublishing: Number(row.outboxPublishing || 0),
+      outboxPublished: Number(row.outboxPublished || 0),
+      outboxFailed: Number(row.outboxFailed || 0),
     };
   }
 
@@ -1022,6 +1294,27 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
       payload: row.payload ?? {},
       receivedAt: new Date(row.receivedAt),
       createdAt: new Date(row.createdAt),
+    };
+  }
+
+  private outboxFromRow(row: any): PaymentOutboxEvent {
+    return {
+      id: row.id,
+      tenantId: row.tenantId,
+      processId: row.processId,
+      eventType: row.eventType,
+      payload: row.payload,
+      status: row.status,
+      attempts: Number(row.attempts || 0),
+      maxAttempts: Number(row.maxAttempts || PAYMENT_OUTBOX_MAX_ATTEMPTS),
+      availableAt: new Date(row.availableAt),
+      lockedUntil: row.lockedUntil ? new Date(row.lockedUntil) : undefined,
+      lockedBy: row.lockedBy ?? undefined,
+      publishedAt: row.publishedAt ? new Date(row.publishedAt) : undefined,
+      failedAt: row.failedAt ? new Date(row.failedAt) : undefined,
+      lastError: row.lastError ?? undefined,
+      createdAt: new Date(row.createdAt),
+      updatedAt: new Date(row.updatedAt),
     };
   }
 }

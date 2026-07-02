@@ -453,6 +453,117 @@ test('keeps settlement outbox disabled by default', async () => {
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 0);
 });
 
+test('creates canonical settlement completed outbox events', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z'),
+    settlementOutboxEnabled: true
+  });
+
+  const process = await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_settlement_event_001',
+      providerReference: 'mpesa_ref_settlement_event_001',
+      amount: { currency: 'MZN', valueMinor: 15025 }
+    })
+  );
+  await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_settlement_event_001',
+    providerEventId: 'provider_event_settlement_event_001',
+    status: 'succeeded'
+  });
+
+  const claimed = await manager.claimOutboxEvents({
+    lockedBy: 'publisher_001',
+    now: new Date('2026-06-30T10:01:00.000Z'),
+    leaseMs: 30_000
+  });
+
+  assert.equal(claimed.length, 1);
+  assert.equal(claimed[0].eventType, 'payments.settlement_completed');
+  assert.equal(claimed[0].payload.event_type, 'payments.settlement_completed');
+  assert.equal(claimed[0].payload.event_version, 1);
+  assert.equal(claimed[0].payload.tenant_id, 'tenant_mz_001');
+  assert.deepEqual(claimed[0].payload.aggregate, {
+    type: 'settlement',
+    id: process.id,
+    version: 1
+  });
+  assert.equal(claimed[0].payload.correlation_id, 'corr_process_default');
+  assert.equal(claimed[0].payload.metadata.producer, 'fpay');
+  assert.deepEqual(claimed[0].payload.payload, {
+    settlement_id: process.id,
+    payment_process_id: process.id,
+    provider_reference: 'mpesa_ref_settlement_event_001',
+    rail: 'mpesa',
+    money: { amount: '150.25', currency: 'MZN' },
+    settled_at: '2026-06-30T10:00:00.000Z',
+    reconciliation_status: 'MATCHED'
+  });
+  assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPublishing, 1);
+
+  await manager.markOutboxEventPublished(claimed[0], new Date('2026-06-30T10:02:00.000Z'));
+  const metrics = await manager.metrics({ tenantId: 'tenant_mz_001' });
+  assert.equal(metrics.outboxPending, 0);
+  assert.equal(metrics.outboxPublishing, 0);
+  assert.equal(metrics.outboxPublished, 1);
+});
+
+test('retries and fails settlement outbox events', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z'),
+    settlementOutboxEnabled: true
+  });
+
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_settlement_retry_001',
+      providerReference: 'mpesa_ref_settlement_retry_001'
+    })
+  );
+  await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_settlement_retry_001',
+    providerEventId: 'provider_event_settlement_retry_001',
+    status: 'succeeded'
+  });
+
+  const first = (await manager.claimOutboxEvents({
+    lockedBy: 'publisher_retry',
+    now: new Date('2026-06-30T10:01:00.000Z'),
+    leaseMs: 30_000
+  }))[0];
+  await manager.markOutboxEventFailed(first, new Error('transport unavailable'), new Date('2026-06-30T10:01:01.000Z'));
+
+  assert.equal((await manager.claimOutboxEvents({
+    lockedBy: 'publisher_retry',
+    now: new Date('2026-06-30T10:01:01.500Z'),
+    leaseMs: 30_000
+  })).length, 0);
+
+  const second = (await manager.claimOutboxEvents({
+    lockedBy: 'publisher_retry',
+    now: new Date('2026-06-30T10:01:02.000Z'),
+    leaseMs: 30_000
+  }))[0];
+  assert.equal(second.attempts, 2);
+  await manager.markOutboxEventFailed(second, new Error('transport unavailable'), new Date('2026-06-30T10:01:03.000Z'));
+
+  const third = (await manager.claimOutboxEvents({
+    lockedBy: 'publisher_retry',
+    now: new Date('2026-06-30T10:01:05.000Z'),
+    leaseMs: 30_000
+  }))[0];
+  assert.equal(third.attempts, 3);
+  await manager.markOutboxEventFailed(third, new Error('transport unavailable'), new Date('2026-06-30T10:01:06.000Z'));
+
+  const metrics = await manager.metrics({ tenantId: 'tenant_mz_001' });
+  assert.equal(metrics.outboxPending, 0);
+  assert.equal(metrics.outboxFailed, 1);
+});
+
 function paymentInput(overrides = {}) {
   return {
     tenantId: 'tenant_mz_001',
