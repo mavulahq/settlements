@@ -131,7 +131,7 @@ export interface DomainEventEnvelope<TPayload extends object = Record<string, un
   idempotency_key?: string;
   payload: TPayload;
   metadata: {
-    producer: 'fpay';
+    producer: 'settlements';
     data_classification: 'restricted';
     schema_uri: string;
   };
@@ -615,7 +615,7 @@ export class PaymentProcessManager {
         idempotency_key: `${process.tenantId}:${process.id}:payments.settlement_completed:v1`,
         payload,
         metadata: {
-          producer: 'fpay',
+          producer: 'settlements',
           data_classification: 'restricted',
           schema_uri: DOMAIN_EVENT_SCHEMA_URI,
         },

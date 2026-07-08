@@ -1,10 +1,10 @@
 {
-  "name": "@getfluxo/fpay",
+  "name": "@mavula/settlements",
   "version": "0.1.0",
   "private": true,
-  "description": "Payment adapter foundation for Fluxo by getfluxo.io",
+  "description": "MAVULA Settlements - payment adapter and reconciliation foundation.",
   "author": "EstandarMustaq <mustaqueestandarjunior@gmail.com>",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "AGPL-3.0-only",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
