@@ -491,7 +491,7 @@ test('creates canonical settlement completed outbox events', async () => {
     version: 1
   });
   assert.equal(claimed[0].payload.correlation_id, 'corr_process_default');
-  assert.equal(claimed[0].payload.metadata.producer, 'fpay');
+  assert.equal(claimed[0].payload.metadata.producer, 'settlements');
   assert.deepEqual(claimed[0].payload.payload, {
     settlement_id: process.id,
     payment_process_id: process.id,
