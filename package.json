@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "MAVULA Settlements - payment adapter and reconciliation foundation.",
-  "author": "EstandarMustaq <mustaqueestandarjunior@gmail.com>",
+  "author": "EstandarMustaq <estandarmustaq@mavula.io>",
   "license": "AGPL-3.0-only",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -19,6 +19,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "guardian:check": "node scripts/guardian.mjs",
     "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
     "test:ci": "tsc -p tsconfig.json && node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
