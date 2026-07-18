@@ -24,6 +24,7 @@
     "test:ci": "tsc -p tsconfig.json && node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prisma:migrate": "prisma migrate deploy --schema prisma/schema.prisma",
+    "database:provision-role": "node scripts/provision-database-role.mjs",
     "lint": "pnpm run typecheck",
     "format:check": "prettier --check .",
     "format": "prettier --write ."

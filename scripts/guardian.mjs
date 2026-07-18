@@ -37,8 +37,28 @@ if (!pkg.types) fail("settlements must publish TypeScript declarations");
   "LICENSE",
   "README.md",
   "prisma/schema.prisma",
+  "scripts/provision-database-role.mjs",
   "tsconfig.json",
 ].forEach(requireFile);
+
+if (pkg.scripts?.["database:provision-role"] !== "node scripts/provision-database-role.mjs") {
+  fail("settlements must expose database:provision-role");
+}
+const provisioner = read("scripts/provision-database-role.mjs");
+for (const required of [
+  "SETTLEMENTS_MIGRATION_DATABASE_URL",
+  "SETTLEMENTS_DATABASE_ROLE_PASSWORD",
+  "settlements_app",
+  "payment_processes",
+  "payment_webhook_receipts",
+  "payment_outbox_events",
+]) {
+  if (!provisioner.includes(required)) fail(`settlements role provisioner missing: ${required}`);
+}
+const roleMigration = read("prisma/migrations/20260718000200_settlements_runtime_role/migration.sql");
+for (const required of ["settlements_app", "NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOINHERIT", "NOBYPASSRLS"]) {
+  if (!roleMigration.includes(required)) fail(`settlements runtime role migration missing: ${required}`);
+}
 
 if (!/SPDX-License-Identifier: AGPL-3\.0-only/.test(read("LICENSE"))) {
   fail("LICENSE must declare AGPL SPDX");
