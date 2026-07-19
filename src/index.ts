@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Pool } from 'pg';
 import type { PoolClient, PoolConfig } from 'pg';
 
@@ -70,6 +70,24 @@ export interface RecordPaymentWebhookInput {
   failureReason?: string;
   payload?: Record<string, unknown>;
   receivedAt?: Date;
+}
+
+export interface VerifyAndRecordWebhookInput extends RecordPaymentWebhookInput {
+  rawBody: string | Buffer;
+  signature: string;
+  secret: string;
+}
+
+export interface TenantScopedExpiryInput {
+  tenantId?: string;
+  allTenants?: boolean;
+  now?: Date;
+}
+
+export interface TenantScopedReconcileInput {
+  tenantId?: string;
+  allTenants?: boolean;
+  limit?: number;
 }
 
 export interface PaymentProcessStatus {
@@ -196,6 +214,8 @@ export interface PaymentProcessStore {
   claimOutboxEvents(input: { limit: number; now: Date; lockUntil: Date; lockedBy: string }): Promise<PaymentOutboxEvent[]>;
   markOutboxEventPublished(event: PaymentOutboxEvent, now: Date): Promise<void>;
   markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, input: { now: Date; retryAt: Date }): Promise<void>;
+  markOutboxEventPublishedById(id: string, lockedBy: string, now: Date): Promise<void>;
+  markOutboxEventFailedById(id: string, lockedBy: string, error: Error, now: Date): Promise<void>;
   listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }): Promise<PaymentProcessStatus[]>;
   expireProcesses(input: { tenantId?: string; now: Date; processIds?: string[] }): Promise<number>;
   metrics(input?: { tenantId?: string }): Promise<PaymentProcessMetrics>;
@@ -304,6 +324,56 @@ export function assertValidPaymentRequest(request: PaymentRequest): PaymentReque
   }
 
   return request;
+}
+
+/**
+ * Verifies an HMAC-SHA256 webhook signature over the raw HTTP body.
+ * HTTP adapters must call {@link verifyAndRecordWebhook} rather than
+ * {@link PaymentProcessManager.recordWebhook} directly.
+ */
+export function verifyWebhookSignature(
+  rawBody: string | Buffer,
+  signature: string,
+  secret: string,
+): boolean {
+  if (!secret || !signature) {
+    return false;
+  }
+
+  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
+  const provided = signature.trim().toLowerCase().replace(/^sha256=/, '');
+  const expectedBuffer = Buffer.from(expected, 'utf8');
+  const providedBuffer = Buffer.from(provided, 'utf8');
+  if (expectedBuffer.length !== providedBuffer.length) {
+    return false;
+  }
+  return timingSafeEqual(expectedBuffer, providedBuffer);
+}
+
+/**
+ * Verifies the webhook signature then records the webhook. HTTP adapters
+ * must use this entrypoint so unsigned provider callbacks cannot mutate state.
+ */
+export async function verifyAndRecordWebhook(
+  manager: PaymentProcessManager,
+  input: VerifyAndRecordWebhookInput,
+): Promise<PaymentProcessStatus> {
+  if (!verifyWebhookSignature(input.rawBody, input.signature, input.secret)) {
+    throw new Error('webhook signature verification failed');
+  }
+
+  const { rawBody: _rawBody, signature: _signature, secret: _secret, ...recordInput } = input;
+  return manager.recordWebhook(recordInput);
+}
+
+function resolveTenantScope(input: { tenantId?: string; allTenants?: boolean }): string | undefined {
+  if (input.allTenants === true) {
+    return undefined;
+  }
+  if (typeof input.tenantId !== 'string' || !input.tenantId.trim()) {
+    throw new Error('tenantId is required unless allTenants is true');
+  }
+  return input.tenantId;
 }
 
 export class PaymentProcessManager {
@@ -447,24 +517,26 @@ export class PaymentProcessManager {
     return this.applyWebhookTransition(process, input.status, input.failureReason, now);
   }
 
-  async reconcile(input: { tenantId?: string; limit?: number } = {}): Promise<{ checked: number; updated: number }> {
+  async reconcile(input: TenantScopedReconcileInput = {}): Promise<{ checked: number; updated: number }> {
+    const tenantId = resolveTenantScope(input);
     const now = this.now();
     const candidates = await this.store.listReconciliationCandidates({
-      tenantId: input.tenantId,
+      tenantId,
       limit: input.limit ?? 100,
       now,
     });
     const expired = await this.store.expireProcesses({
-      tenantId: input.tenantId,
+      tenantId,
       now,
       processIds: candidates.map((candidate) => candidate.id),
     });
     return { checked: candidates.length, updated: expired };
   }
 
-  async expireOverdue(input: { tenantId?: string; now?: Date } = {}): Promise<{ expired: number }> {
+  async expireOverdue(input: TenantScopedExpiryInput = {}): Promise<{ expired: number }> {
+    const tenantId = resolveTenantScope(input);
     const expired = await this.store.expireProcesses({
-      tenantId: input.tenantId,
+      tenantId,
       now: input.now ?? this.now(),
     });
     return { expired };
@@ -494,6 +566,31 @@ export class PaymentProcessManager {
       now,
       retryAt: new Date(now.getTime() + retryDelayMs),
     });
+  }
+
+  markOutboxEventPublishedById(id: string, lockedBy: string, now = this.now()): Promise<void> {
+    if (!id.trim()) {
+      throw new Error('outbox event id is required');
+    }
+    if (!lockedBy.trim()) {
+      throw new Error('lockedBy is required');
+    }
+    return this.store.markOutboxEventPublishedById(id, lockedBy, now);
+  }
+
+  markOutboxEventFailedById(
+    id: string,
+    lockedBy: string,
+    error: Error,
+    now = this.now(),
+  ): Promise<void> {
+    if (!id.trim()) {
+      throw new Error('outbox event id is required');
+    }
+    if (!lockedBy.trim()) {
+      throw new Error('lockedBy is required');
+    }
+    return this.store.markOutboxEventFailedById(id, lockedBy, error, now);
   }
 
   private async applyWebhookTransition(
@@ -834,6 +931,26 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
     }));
   }
 
+  async markOutboxEventPublishedById(id: string, lockedBy: string, now: Date) {
+    const current = this.outbox.get(id);
+    if (!current) {
+      return;
+    }
+    return this.markOutboxEventPublished({ ...current, lockedBy }, now);
+  }
+
+  async markOutboxEventFailedById(id: string, lockedBy: string, error: Error, now: Date) {
+    const current = this.outbox.get(id);
+    if (!current || current.status !== 'PUBLISHING' || current.lockedBy !== lockedBy) {
+      return;
+    }
+    const retryDelayMs = Math.min(60_000, 1000 * 2 ** Math.max(current.attempts - 1, 0));
+    return this.markOutboxEventFailed(current, error, {
+      now,
+      retryAt: new Date(now.getTime() + retryDelayMs),
+    });
+  }
+
   async listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }) {
     return [...this.processes.values()]
       .filter(
@@ -1129,18 +1246,7 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
   }
 
   async markOutboxEventPublished(event: PaymentOutboxEvent, now: Date) {
-    await this.pool.query(
-      `UPDATE "payment_outbox_events"
-      SET "status" = 'PUBLISHED',
-          "publishedAt" = $2,
-          "lockedUntil" = NULL,
-          "lockedBy" = NULL,
-          "updatedAt" = $2
-      WHERE "id" = $1
-        AND "status" = 'PUBLISHING'
-        AND "lockedBy" = $3`,
-      [event.id, now, event.lockedBy ?? null],
-    );
+    await this.markOutboxEventPublishedById(event.id, event.lockedBy ?? '', now);
   }
 
   async markOutboxEventFailed(event: PaymentOutboxEvent, error: Error, input: { now: Date; retryAt: Date }) {
@@ -1167,6 +1273,41 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
         event.lockedBy ?? null,
       ],
     );
+  }
+
+  async markOutboxEventPublishedById(id: string, lockedBy: string, now: Date) {
+    await this.pool.query(
+      `UPDATE "payment_outbox_events"
+      SET "status" = 'PUBLISHED',
+          "publishedAt" = $2,
+          "lockedUntil" = NULL,
+          "lockedBy" = NULL,
+          "updatedAt" = $2
+      WHERE "id" = $1
+        AND "status" = 'PUBLISHING'
+        AND "lockedBy" = $3`,
+      [id, now, lockedBy],
+    );
+  }
+
+  async markOutboxEventFailedById(id: string, lockedBy: string, error: Error, now: Date) {
+    const result = await this.pool.query(
+      `SELECT * FROM "payment_outbox_events"
+      WHERE "id" = $1
+        AND "status" = 'PUBLISHING'
+        AND "lockedBy" = $2
+      LIMIT 1`,
+      [id, lockedBy],
+    );
+    if (!result.rows[0]) {
+      return;
+    }
+    const event = this.outboxFromRow(result.rows[0]);
+    const retryDelayMs = Math.min(60_000, 1000 * 2 ** Math.max(event.attempts - 1, 0));
+    await this.markOutboxEventFailed(event, error, {
+      now,
+      retryAt: new Date(now.getTime() + retryDelayMs),
+    });
   }
 
   async listReconciliationCandidates(input: { tenantId?: string; limit: number; now: Date }) {

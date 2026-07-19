@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { createHmac } from 'node:crypto';
+
 import {
   MemoryPaymentProcessStore,
   PaymentProcessManager,
-  assertValidPaymentRequest
+  assertValidPaymentRequest,
+  verifyAndRecordWebhook,
+  verifyWebhookSignature
 } from '../dist/index.js';
 
 test('validates a payment request foundation contract', () => {
@@ -365,6 +369,76 @@ test('expires overdue active processes', async () => {
   assert.equal(stored?.state, 'EXPIRED');
 });
 
+test('rejects expireOverdue and reconcile without tenant scope', async () => {
+  const manager = new PaymentProcessManager(new MemoryPaymentProcessStore());
+  await assert.rejects(() => manager.expireOverdue({}), /tenantId is required unless allTenants is true/);
+  await assert.rejects(() => manager.reconcile({}), /tenantId is required unless allTenants is true/);
+});
+
+test('allows expireOverdue across tenants only with allTenants', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z')
+  });
+
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_expire_all_001',
+      providerReference: 'mpesa_ref_expire_all_001',
+      expiresAt: new Date('2026-06-30T09:00:00.000Z')
+    })
+  );
+
+  const result = await manager.expireOverdue({
+    allTenants: true,
+    now: new Date('2026-06-30T11:00:00.000Z')
+  });
+  assert.equal(result.expired, 1);
+});
+
+test('verifies webhook signatures before recording', async () => {
+  const store = new MemoryPaymentProcessStore();
+  const manager = new PaymentProcessManager(store);
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_signed_webhook_001',
+      providerReference: 'mpesa_ref_signed_001'
+    })
+  );
+
+  const rawBody = JSON.stringify({ provider_reference: 'mpesa_ref_signed_001', status: 'succeeded' });
+  const secret = 'webhook-secret';
+  const signature = createHmac('sha256', secret).update(rawBody).digest('hex');
+
+  assert.equal(verifyWebhookSignature(rawBody, signature, secret), true);
+  assert.equal(verifyWebhookSignature(rawBody, 'deadbeef', secret), false);
+
+  await assert.rejects(
+    () =>
+      verifyAndRecordWebhook(manager, {
+        rawBody,
+        signature: 'invalid',
+        secret,
+        tenantId: 'tenant_mz_001',
+        providerReference: 'mpesa_ref_signed_001',
+        providerEventId: 'provider_event_signed_001',
+        status: 'succeeded'
+      }),
+    /webhook signature verification failed/
+  );
+
+  const settled = await verifyAndRecordWebhook(manager, {
+    rawBody,
+    signature,
+    secret,
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_signed_001',
+    providerEventId: 'provider_event_signed_001',
+    status: 'succeeded'
+  });
+  assert.equal(settled.state, 'SETTLED');
+});
+
 test('reconciles only selected candidates', async () => {
   const store = new MemoryPaymentProcessStore();
   const manager = new PaymentProcessManager(store, {
@@ -503,7 +577,7 @@ test('creates canonical settlement completed outbox events', async () => {
   });
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPublishing, 1);
 
-  await manager.markOutboxEventPublished(claimed[0], new Date('2026-06-30T10:02:00.000Z'));
+  await manager.markOutboxEventPublishedById(claimed[0].id, 'publisher_001', new Date('2026-06-30T10:02:00.000Z'));
   const metrics = await manager.metrics({ tenantId: 'tenant_mz_001' });
   assert.equal(metrics.outboxPending, 0);
   assert.equal(metrics.outboxPublishing, 0);
