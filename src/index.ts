@@ -171,20 +171,24 @@ export interface PaymentOutboxEvent {
   updatedAt: Date;
 }
 
+export interface PaymentProcessUpdate {
+  providerReference?: string;
+  state?: PaymentProcessState;
+  failureReason?: string;
+  settledAt?: Date;
+  updatedAt: Date;
+  expectedState?: PaymentProcessState;
+}
+
 export interface PaymentProcessStore {
   findProcessByIdempotencyKey(tenantId: string, idempotencyKey: string): Promise<PaymentProcessStatus | undefined>;
   findProcessByProviderReference(tenantId: string, providerReference: string): Promise<PaymentProcessStatus | undefined>;
   createProcess(process: PaymentProcessStatus): Promise<PaymentProcessStatus>;
-  updateProcess(
+  updateProcess(processId: string, patch: PaymentProcessUpdate): Promise<PaymentProcessStatus | undefined>;
+  updateProcessWithOutboxEvent(
     processId: string,
-    patch: {
-      providerReference?: string;
-      state?: PaymentProcessState;
-      failureReason?: string;
-      settledAt?: Date;
-      updatedAt: Date;
-      expectedState?: PaymentProcessState;
-    },
+    patch: PaymentProcessUpdate,
+    event: PaymentOutboxEvent,
   ): Promise<PaymentProcessStatus | undefined>;
   findWebhookReceipt(
     tenantId: string,
@@ -509,13 +513,28 @@ export class PaymentProcessManager {
       return process;
     }
 
-    const updated = await this.store.updateProcess(process.id, {
+    const patch: PaymentProcessUpdate = {
       state: transition.state,
       failureReason: nextFailureReason,
       settledAt: transition.state === 'SETTLED' ? now : undefined,
       updatedAt: now,
       expectedState: process.state,
-    });
+    };
+    const settlementProcess: PaymentProcessStatus = {
+      ...process,
+      state: transition.state,
+      failureReason: nextFailureReason,
+      settledAt: transition.state === 'SETTLED' ? now : process.settledAt,
+      updatedAt: now,
+    };
+    const outboxEvent = this.settlementOutboxEnabled
+      && settlementProcess.state === 'SETTLED'
+      && status === 'succeeded'
+      ? this.settlementOutboxEvent(settlementProcess, now)
+      : undefined;
+    const updated = outboxEvent
+      ? await this.store.updateProcessWithOutboxEvent(process.id, patch, outboxEvent)
+      : await this.store.updateProcess(process.id, patch);
     if (!updated) {
       const current = process.providerReference
         ? await this.store.findProcessByProviderReference(process.tenantId, process.providerReference)
@@ -525,8 +544,6 @@ export class PaymentProcessManager {
       }
       return this.applyWebhookTransition(current, status, failureReason, now);
     }
-
-    await this.appendSettlementOutboxIfRequired(updated, status, now);
 
     return updated;
   }
@@ -714,17 +731,7 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
     return this.cloneProcess(process);
   }
 
-  async updateProcess(
-    processId: string,
-    patch: {
-      providerReference?: string;
-      state?: PaymentProcessState;
-      failureReason?: string;
-      settledAt?: Date;
-      updatedAt: Date;
-      expectedState?: PaymentProcessState;
-    },
-  ) {
+  async updateProcess(processId: string, patch: PaymentProcessUpdate) {
     const current = this.processes.get(processId);
     if (!current) {
       throw new Error(`payment process not found: ${processId}`);
@@ -752,6 +759,18 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
       this.providerReferences.set(this.key(updated.tenantId, updated.providerReference), processId);
     }
     return this.cloneProcess(updated);
+  }
+
+  async updateProcessWithOutboxEvent(
+    processId: string,
+    patch: PaymentProcessUpdate,
+    event: PaymentOutboxEvent,
+  ) {
+    const updated = await this.updateProcess(processId, patch);
+    if (updated) {
+      await this.appendOutboxEvent(event);
+    }
+    return updated;
   }
 
   async findWebhookReceipt(tenantId: string, providerReference: string, providerEventId: string) {
@@ -1002,18 +1021,38 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
     return existing;
   }
 
-  async updateProcess(
+  async updateProcess(processId: string, patch: PaymentProcessUpdate) {
+    return this.updateProcessQuery(this.pool, processId, patch);
+  }
+
+  async updateProcessWithOutboxEvent(
     processId: string,
-    patch: {
-      providerReference?: string;
-      state?: PaymentProcessState;
-      failureReason?: string;
-      settledAt?: Date;
-      updatedAt: Date;
-      expectedState?: PaymentProcessState;
-    },
+    patch: PaymentProcessUpdate,
+    event: PaymentOutboxEvent,
   ) {
-    const result = await this.pool.query(
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updated = await this.updateProcessQuery(client, processId, patch);
+      if (updated) {
+        await this.appendOutboxEventQuery(client, event);
+      }
+      await client.query('COMMIT');
+      return updated;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async updateProcessQuery(
+    client: Pool | PoolClient,
+    processId: string,
+    patch: PaymentProcessUpdate,
+  ) {
+    const result = await client.query(
       `UPDATE "payment_processes"
       SET "providerReference" = COALESCE($2, "providerReference"),
           "state" = COALESCE($3, "state"),
@@ -1075,7 +1114,11 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
   }
 
   async appendOutboxEvent(event: PaymentOutboxEvent) {
-    await this.pool.query(
+    await this.appendOutboxEventQuery(this.pool, event);
+  }
+
+  private async appendOutboxEventQuery(client: Pool | PoolClient, event: PaymentOutboxEvent) {
+    await client.query(
       `INSERT INTO "payment_outbox_events" (
         "id", "tenantId", "processId", "eventType", "payload", "status", "attempts", "maxAttempts",
         "availableAt", "lockedUntil", "lockedBy", "publishedAt", "failedAt", "lastError", "createdAt", "updatedAt"

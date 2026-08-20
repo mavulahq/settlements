@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   MemoryPaymentProcessStore,
   PaymentProcessManager,
+  PostgresPaymentProcessStore,
   assertValidPaymentRequest
 } from '../dist/index.js';
 
@@ -248,6 +249,122 @@ test('replays duplicate webhook receipts without losing transitions', async () =
   assert.deepEqual(first.settledAt, new Date('2026-06-30T10:00:00.000Z'));
   assert.equal(second.state, 'SETTLED');
   assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 1);
+});
+
+test('atomically retries settlement state and outbox persistence', async () => {
+  class FailOnceAtomicStore extends MemoryPaymentProcessStore {
+    atomicAttempts = 0;
+
+    async updateProcessWithOutboxEvent(processId, patch, event) {
+      this.atomicAttempts += 1;
+      if (this.atomicAttempts === 1) {
+        throw new Error('simulated transactional outbox failure');
+      }
+      return super.updateProcessWithOutboxEvent(processId, patch, event);
+    }
+  }
+
+  const store = new FailOnceAtomicStore();
+  const manager = new PaymentProcessManager(store, {
+    now: () => new Date('2026-06-30T10:00:00.000Z'),
+    settlementOutboxEnabled: true
+  });
+  await manager.start(
+    paymentInput({
+      idempotencyKey: 'idem_atomic_settlement_001',
+      providerReference: 'mpesa_ref_atomic_settlement_001'
+    })
+  );
+  const webhook = {
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_atomic_settlement_001',
+    providerEventId: 'provider_event_atomic_settlement_001',
+    status: 'succeeded'
+  };
+
+  await assert.rejects(() => manager.recordWebhook(webhook), /transactional outbox failure/);
+  const afterFailure = await store.findProcessByProviderReference(
+    'tenant_mz_001',
+    'mpesa_ref_atomic_settlement_001'
+  );
+  assert.equal(afterFailure?.state, 'PROVIDER_PENDING');
+  assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 0);
+
+  const settled = await manager.recordWebhook(webhook);
+  assert.equal(settled.state, 'SETTLED');
+  assert.equal(store.atomicAttempts, 2);
+  assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPending, 1);
+});
+
+test('rolls back the Postgres settlement transition when the outbox insert fails', async () => {
+  const statements = [];
+  let released = false;
+  const client = {
+    async query(statement) {
+      const operation = statement.trim().split(/\s+/, 1)[0];
+      statements.push(operation);
+      if (operation === 'UPDATE') {
+        return {
+          rows: [{
+            id: 'process_atomic_001',
+            tenantId: 'tenant_mz_001',
+            idempotencyKey: 'idem_atomic_001',
+            correlationId: 'corr_atomic_001',
+            rail: 'mpesa',
+            amount: { currency: 'MZN', valueMinor: 15000 },
+            payer: { accountRef: 'customer_001' },
+            payee: { accountRef: 'merchant_001' },
+            providerReference: 'mpesa_ref_atomic_001',
+            state: 'SETTLED',
+            failureReason: null,
+            metadata: {},
+            expiresAt: null,
+            settledAt: new Date('2026-06-30T10:00:00.000Z'),
+            createdAt: new Date('2026-06-30T09:00:00.000Z'),
+            updatedAt: new Date('2026-06-30T10:00:00.000Z')
+          }]
+        };
+      }
+      if (operation === 'INSERT') {
+        throw new Error('outbox insert unavailable');
+      }
+      return { rows: [] };
+    },
+    release() {
+      released = true;
+    }
+  };
+  const store = new PostgresPaymentProcessStore({
+    connect: async () => client
+  });
+
+  await assert.rejects(
+    () => store.updateProcessWithOutboxEvent(
+      'process_atomic_001',
+      {
+        state: 'SETTLED',
+        settledAt: new Date('2026-06-30T10:00:00.000Z'),
+        updatedAt: new Date('2026-06-30T10:00:00.000Z'),
+        expectedState: 'PROVIDER_PENDING'
+      },
+      {
+        id: 'outbox_atomic_001',
+        tenantId: 'tenant_mz_001',
+        processId: 'process_atomic_001',
+        eventType: 'payments.settlement_completed',
+        payload: {},
+        status: 'PENDING',
+        attempts: 0,
+        maxAttempts: 3,
+        availableAt: new Date('2026-06-30T10:00:00.000Z'),
+        createdAt: new Date('2026-06-30T10:00:00.000Z'),
+        updatedAt: new Date('2026-06-30T10:00:00.000Z')
+      }
+    ),
+    /outbox insert unavailable/
+  );
+  assert.deepEqual(statements, ['BEGIN', 'UPDATE', 'INSERT', 'ROLLBACK']);
+  assert.equal(released, true);
 });
 
 test('ignores failure reasons on no-op webhooks', async () => {
