@@ -769,14 +769,27 @@ export class MemoryPaymentProcessStore implements PaymentProcessStore {
   }
 
   async appendOutboxEvent(event: PaymentOutboxEvent) {
-    if (
-      [...this.outbox.values()].some(
-        (stored) =>
-          stored.tenantId === event.tenantId &&
-          stored.processId === event.processId &&
-          stored.eventType === event.eventType,
-      )
-    ) {
+    const existing = [...this.outbox.values()].find(
+      (stored) =>
+        stored.tenantId === event.tenantId &&
+        stored.processId === event.processId &&
+        stored.eventType === event.eventType,
+    );
+    if (existing?.status === 'FAILED') {
+      this.outbox.set(existing.id, this.cloneOutbox({
+        ...existing,
+        status: 'PENDING',
+        attempts: 0,
+        availableAt: event.availableAt,
+        lockedUntil: undefined,
+        lockedBy: undefined,
+        failedAt: undefined,
+        lastError: undefined,
+        updatedAt: event.updatedAt,
+      }));
+      return;
+    }
+    if (existing) {
       return;
     }
     this.outbox.set(event.id, this.cloneOutbox(event));
@@ -1080,7 +1093,16 @@ export class PostgresPaymentProcessStore implements PaymentProcessStore {
         "id", "tenantId", "processId", "eventType", "payload", "status", "attempts", "maxAttempts",
         "availableAt", "lockedUntil", "lockedBy", "publishedAt", "failedAt", "lastError", "createdAt", "updatedAt"
       ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-      ON CONFLICT ("tenantId", "processId", "eventType") DO NOTHING`,
+      ON CONFLICT ("tenantId", "processId", "eventType") DO UPDATE
+      SET "status" = 'PENDING',
+          "attempts" = 0,
+          "availableAt" = EXCLUDED."availableAt",
+          "lockedUntil" = NULL,
+          "lockedBy" = NULL,
+          "failedAt" = NULL,
+          "lastError" = NULL,
+          "updatedAt" = EXCLUDED."updatedAt"
+      WHERE "payment_outbox_events"."status" = 'FAILED'`,
       [
         event.id,
         event.tenantId,

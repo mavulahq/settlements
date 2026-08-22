@@ -510,7 +510,7 @@ test('creates canonical settlement completed outbox events', async () => {
   assert.equal(metrics.outboxPublished, 1);
 });
 
-test('retries and fails settlement outbox events', async () => {
+test('retries failed settlement outbox events after webhook replay', async () => {
   const store = new MemoryPaymentProcessStore();
   const manager = new PaymentProcessManager(store, {
     now: () => new Date('2026-06-30T10:00:00.000Z'),
@@ -562,6 +562,26 @@ test('retries and fails settlement outbox events', async () => {
   const metrics = await manager.metrics({ tenantId: 'tenant_mz_001' });
   assert.equal(metrics.outboxPending, 0);
   assert.equal(metrics.outboxFailed, 1);
+
+  await manager.recordWebhook({
+    tenantId: 'tenant_mz_001',
+    providerReference: 'mpesa_ref_settlement_retry_001',
+    providerEventId: 'provider_event_settlement_retry_001',
+    status: 'succeeded'
+  });
+
+  const recoveredMetrics = await manager.metrics({ tenantId: 'tenant_mz_001' });
+  assert.equal(recoveredMetrics.outboxPending, 1);
+  assert.equal(recoveredMetrics.outboxFailed, 0);
+  const recovered = (await manager.claimOutboxEvents({
+    lockedBy: 'publisher_recovery',
+    now: new Date('2026-06-30T10:02:00.000Z'),
+    leaseMs: 30_000
+  }))[0];
+  assert.equal(recovered.id, first.id);
+  assert.equal(recovered.attempts, 1);
+  await manager.markOutboxEventPublished(recovered, new Date('2026-06-30T10:02:01.000Z'));
+  assert.equal((await manager.metrics({ tenantId: 'tenant_mz_001' })).outboxPublished, 1);
 });
 
 function paymentInput(overrides = {}) {
